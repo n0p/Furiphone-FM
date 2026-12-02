@@ -1,0 +1,22 @@
+# artefactos de ejecución / depuración
+__pycache__/
+*.py[cod]
+*.wav
+*.raw
+*.png
+*.jpg
+*.log
+*.csv
+*.bin
+
+# capturas y volcados temporales
+/tmp/
+
+# entornos virtuales
+.venv/
+venv/
+
+# editores
+.vscode/
+.idea/
+*.swp

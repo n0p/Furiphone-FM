@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FM Radio
+Comment=Recepción FM con el chip de conectividad MT6635 (sin módem)
+Exec=/usr/local/bin/fmradio
+Icon=radio
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=fm;radio;receptor;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;
