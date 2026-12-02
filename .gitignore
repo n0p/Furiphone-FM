@@ -5,6 +5,7 @@ __pycache__/
 *.raw
 *.png
 *.jpg
+!docs/*.png
 *.log
 *.csv
 *.bin

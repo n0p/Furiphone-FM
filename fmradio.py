@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections import Counter, deque
 import time
 
 import gi
@@ -49,7 +50,7 @@ IOC_ISPOWERED = _iowr(24)
 IOC_SOFTMUTE = _iowr(63)
 
 BAND_UE, SPACE_100K = 1, 1
-FMIN, FMAX = 8750, 10800
+FMIN, FMAX = 6500, 10800
 
 
 class TuneParm(C.LittleEndianStructure):
@@ -110,9 +111,42 @@ def ioctl(fd, req, obj):
 
 
 def clean_rds(b):
+    """PS: 8 caracteres, se pueden colapsar espacios."""
     s = bytes(b).decode("latin-1", "ignore").replace("\x00", " ")
     s = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in s)
     return " ".join(s.split())
+
+
+def rds_text(b):
+    """RadioText: conserva los espacios internos (colapsarlos desplaza el texto)."""
+    raw = bytes(b)
+    cut = raw.find(b"\x00")
+    if cut < 0:
+        cut = len(raw)
+    s = raw[:cut].decode("latin-1", "ignore")
+    s = "".join(ch if 32 <= ord(ch) < 127 else " " for ch in s)
+    return s.rstrip()
+
+
+RT_OK = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+            "0123456789 .,:;-+/()¿?'!\"%ºª")
+
+
+def rt_clean(t):
+    """El RDS con errores de bit produce texto basura: filtro conservador."""
+    if len(t) < 8 or "  " in t:
+        return False
+    return all(c in RT_OK for c in t)
+
+
+def best_rt(r):
+    """De los 4 buffers de RT, el que tenga menos huecos."""
+    best, best_score = "", -1
+    for i in range(4):
+        t = rds_text(r.rt.txt[i])
+        if len(t) > best_score:
+            best, best_score = t, len(t)
+    return best
 
 
 # ------------------------------------------------------------ FM engine ----
@@ -125,6 +159,9 @@ class FmEngine:
         self.output = None            # sink de PulseAudio (None = defecto)
         self.port = None              # puerto del sink del teléfono
         self.rds = {"ps": "", "rt": "", "pi": 0, "pty": 0, "stereo": False}
+        self._ps_votes = {}
+        self._rt_votes = {}
+        self._rt_hist = deque(maxlen=60)
         self._lock = threading.RLock()
         self._proc_rec = None
         self._proc_play = None
@@ -166,6 +203,9 @@ class FmEngine:
         ioctl(self.fd, IOC_TUNE, p)
         self.freq = int(freq)
         self.rds = {"ps": "", "rt": "", "pi": 0, "pty": 0, "stereo": False}
+        self._ps_votes = {}
+        self._rt_votes = {}
+        self._rt_hist.clear()
         return p.err
 
     def tune(self, freq):
@@ -309,24 +349,29 @@ class FmEngine:
             except OSError:
                 pass
 
-    def wait_pi(self, timeout=1.2):
+    def wait_pi(self, timeout=1.6):
         t0 = time.time()
+        pi = 0
+        votes = {}
         while time.time() - t0 < timeout:
             with self._lock:
                 try:
                     d = os.read(self.fd, C.sizeof(Rds))
                 except OSError:
-                    return 0, ""
+                    return pi, ""
             if len(d) == C.sizeof(Rds):
                 r = Rds.from_buffer_copy(d)
                 if r.pi:
-                    blocks = [clean_rds(r.ps.ps[i]) for i in range(4)]
-                    good = [b for b in blocks if len(b) >= 2]
-                    ps = max(set(good), key=lambda x: (good.count(x), len(x))) if good else ""
-                    return r.pi, ps
+                    pi = r.pi
+                blocks = [clean_rds(r.ps.ps[i]) for i in range(4)]
+                good = [b for b in blocks if len(b) >= 2]
+                if good:
+                    ps = max(set(good), key=lambda x: (good.count(x), len(x)))
+                    votes[ps] = votes.get(ps, 0) + 1
             else:
                 time.sleep(0.03)
-        return 0, ""
+        ps = max(votes, key=lambda k: (votes[k], len(k))) if votes else ""
+        return pi, ps
 
     def poll_rds(self):
         if not self._lock.acquire(blocking=False):
@@ -346,11 +391,24 @@ class FmEngine:
         if good:
             ps = max(set(good), key=lambda x: (good.count(x), len(x)))
             if len(ps) >= 2:
-                self.rds["ps"] = ps
-        rts = [clean_rds(r.rt.txt[i]) for i in range(4)]
-        rt = max(rts, key=len) if rts else ""
-        if len(rt) >= len(self.rds.get("rt", "")) and len(rt) >= 3:
-            self.rds["rt"] = rt
+                # votación entre lecturas: el PS con errores de bit no gana
+                self._ps_votes[ps] = self._ps_votes.get(ps, 0) + 1
+                # gana el PS más repetido; a igualdad, el más largo
+                best = max(self._ps_votes,
+                           key=lambda k: (self._ps_votes[k], len(k)))
+                self.rds["ps"] = best
+        rt = best_rt(r)
+        if rt_clean(rt):
+            self._rt_votes[rt] = self._rt_votes.get(rt, 0) + 1
+            cand = [k for k, v in self._rt_votes.items() if v >= 2]
+            if cand:
+                self.rds["rt"] = max(cand, key=lambda k: (self._rt_votes[k], len(k)))
+            if os.environ.get("FMRADIO_DEBUG"):
+                try:
+                    with open("/tmp/fmrt.log", "a") as fh:
+                        fh.write(repr(rt) + "\n")
+                except Exception:
+                    pass
         self.rds.update({"pi": r.pi, "pty": r.pty, "stereo": bool(r.flag.v[3])})
         return self.rds
 
@@ -373,7 +431,7 @@ class LcdDisplay(Gtk.DrawingArea):
 
     def __init__(self):
         super().__init__()
-        self.set_content_height(238)
+        self.set_content_height(204)
         self.set_draw_func(self._draw)
         self.freq = 10030
         self.level = 0.0
@@ -444,9 +502,13 @@ class LcdDisplay(Gtk.DrawingArea):
         cell_w = (dx1 - dx0) / (nd + 0.45)
         top_btn = 22
         bot_btn = 22
-        dy0 = pad + top_btn + 6
-        dy1 = h - pad - bot_btn - 22
-        cell_h = dy1 - dy0
+        band0 = pad + top_btn + 6
+        band1 = h - pad - bot_btn - 6
+        avail = band1 - band0
+        dw = cell_w * 0.82
+        cell_h = min(avail, dw * 1.8)     # factor de forma de 7 segmentos
+        dy0 = band0 + (avail - cell_h) / 2
+        dy1 = dy0 + cell_h
 
         self._cells = []
         self._top_zone = (pad, pad + top_btn)
@@ -588,6 +650,9 @@ def scan_band(engine, progress_cb, done_cb, cancel):
             if i % 10 == 0:
                 GLib.idle_add(progress_cb, 0.35 * i / len(freqs))
 
+        if cands:
+            top = max(r for r, _f in cands)
+            cands = [(r, f) for r, f in cands if r >= top - 35]
         cands.sort(reverse=True)
         uniq = []
         for rssi, f in cands:
@@ -601,7 +666,7 @@ def scan_band(engine, progress_cb, done_cb, cancel):
             if cancel.is_set():
                 break
             engine.tune(f)
-            pi, ps = engine.wait_pi(1.2)
+            pi, ps = engine.wait_pi(1.6)
             if pi:
                 stations.append((f, ps, pi))
             GLib.idle_add(progress_cb, 0.35 + 0.65 * (i + 1) / max(1, len(cands)))
@@ -710,11 +775,7 @@ class Window(Adw.ApplicationWindow):
 
         self.rt_lbl = Gtk.Label(label="")
         self.rt_lbl.add_css_class("dim-label")
-        self.rt_lbl.set_wrap(True)
-        self.rt_lbl.set_lines(2)
-        self.rt_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-        self.rt_lbl.set_max_width_chars(34)
-        box.append(self.rt_lbl)
+        self.rt_lbl.set_visible(False)
 
         row = Gtk.Box(spacing=10)
         row.set_halign(Gtk.Align.CENTER)
@@ -823,6 +884,8 @@ class Window(Adw.ApplicationWindow):
     def save_preset(self):
         f = int(self.engine.freq or self.lcd.freq)
         name = (self.engine.rds.get("ps") or "").strip()
+        if len(name) < 3:
+            name = ""
         for p in self.presets:
             if p["freq"] == f:
                 if name:
@@ -875,7 +938,8 @@ class Window(Adw.ApplicationWindow):
         if os.environ.get("FMRADIO_AUTOSCAN"):
             GLib.timeout_add(2500, self._autoscan)
         if os.environ.get("FMRADIO_UI_TEST"):
-            GLib.timeout_add(3000, self._selftest)
+            if os.environ["FMRADIO_UI_TEST"] == "1":
+                GLib.timeout_add(3000, self._selftest)
             if os.environ["FMRADIO_UI_TEST"] == "popover":
                 GLib.timeout_add(4000, self._selftest_popover)
             if os.environ["FMRADIO_UI_TEST"] == "presets":
@@ -981,7 +1045,6 @@ class Window(Adw.ApplicationWindow):
         self.lcd.tuning = True
         self.lcd.queue_draw()
         self.ps_lbl.set_text("—")
-        self.rt_lbl.set_text("")
         self._pending = freq
         if self._tuning_thread is None or not self._tuning_thread.is_alive():
             self._tuning_thread = threading.Thread(target=self._tune_worker, daemon=True)
@@ -1082,8 +1145,6 @@ class Window(Adw.ApplicationWindow):
             ps = r["ps"] if len(r["ps"]) >= 2 else "—"
             if ps != self.ps_lbl.get_text():
                 self.ps_lbl.set_text(ps)
-            if r["rt"] and r["rt"] != self.rt_lbl.get_text():
-                self.rt_lbl.set_text(r["rt"])
             extra = " · estéreo" if r["stereo"] else ""
             if r["pi"]:
                 self.info.set_text(f"PI {r['pi']:04X} · PTY {r['pty']}{extra}")
@@ -1120,7 +1181,8 @@ class Window(Adw.ApplicationWindow):
         while self.list.get_first_child():
             self.list.remove(self.list.get_first_child())
         for f, ps, pi in sorted(stations):
-            r = Adw.ActionRow(title=f"{f/100:.2f} MHz", subtitle=ps or f"PI {pi:04X}")
+            name = ps if len(ps) >= 4 else f"PI {pi:04X}"
+            r = Adw.ActionRow(title=f"{f/100:.2f} MHz", subtitle=name)
             r.freq = f
             r.set_activatable(True)
             self.list.append(r)

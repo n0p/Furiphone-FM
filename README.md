@@ -1,5 +1,7 @@
 # FM Radio para FuriPhone FLX1
 
+![FM Radio en el FuriPhone FLX1](docs/captura.png)
+
 Recepción FM con el **chip de FM del combo de conectividad MediaTek MT6635
 (CONNAC2x)**, vía `/dev/fm`. No usa el módem.
 
@@ -43,10 +45,14 @@ KERNEL=="fm", GROUP="radio", MODE="0660"
 App "FM Radio" en el cajón de aplicaciones, o `fmradio` por SSH:
 
 * pantalla **LCD de 7 segmentos** (estilo radio de los 90) con barra de nivel
-  de señal a la izquierda
+  de señal a la izquierda y **5 dígitos** (paso de 10 kHz: 100.30)
+* rango **65.00 – 108.00 MHz** (el chip acepta por debajo de 87.5; en España no
+  hay emisoras ahí, pero se deja el rango completo)
 * **flechas ▲/▼ encima y debajo de cada dígito**: suben/bajan ese dígito
-  (0.1, 1, 10 o 100 MHz) como en un dial mecánico
+  (10 kHz, 100 kHz, 1 MHz, 10 MHz) como en un dial mecánico, con acarreo
 * ◀ / ▶ sintonizan ±0.1 MHz
+* pestaña **Memorias**: la estrella guarda la emisora actual (con el nombre
+  RDS), se puede renombrar/borrar y tocar una fila para sintonizarla
 * selector de salida: **altavoz** (aunque haya auriculares puestos, que hacen
   de antena), auriculares, earpiece o Bluetooth. El altavoz se fuerza con
   `pactl set-sink-port audio-manager-output output-speaker` (el codec enciende
